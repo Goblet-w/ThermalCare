@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+
+build/
+*.bin
+*.elf
+*.map
+*.log
+
+.vscode/
+.idea/
+
