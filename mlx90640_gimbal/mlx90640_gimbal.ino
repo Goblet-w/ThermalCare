@@ -16,6 +16,8 @@ constexpr uint32_t I2C_FAST_FREQUENCY = 400000;
 constexpr uint32_t I2C_MEDIUM_FREQUENCY = 200000;
 constexpr uint32_t I2C_SAFE_FREQUENCY = 100000;
 constexpr uint32_t SERIAL_BAUD = 921600;
+constexpr bool PRINT_CSV = false;
+constexpr uint8_t CSV_FRAME_DIVIDER = 4;
 
 constexpr int PAN_SERVO_PIN = 25;   // D1: horizontal axis
 constexpr int TILT_SERVO_PIN = 26;  // D2: vertical axis
@@ -45,6 +47,7 @@ constexpr float ALPHA_BETA_BETA = 0.06f;
 constexpr float MAX_TRACKER_VELOCITY_PIXELS_PER_SECOND = 15.0f;
 constexpr float PREDICTION_LEAD_SECONDS = 0.06f;
 constexpr uint32_t TARGET_TIMEOUT_MS = 350;
+constexpr float MAX_MEASUREMENT_JUMP_PIXELS = 7.0f;
 constexpr float SWITCH_CANDIDATE_RADIUS_PIXELS = 1.8f;
 constexpr uint8_t SWITCH_CONFIRMATION_FRAMES = 4;
 constexpr float MIN_PLAUSIBLE_SCENE_MEAN_C = -20.0f;
@@ -67,6 +70,7 @@ constexpr float THERMAL_EMISSIVITY = 0.95f;
 Adafruit_MLX90640 mlx;
 float frame[PIXEL_COUNT];
 uint16_t rawSubpage[834];
+uint8_t receivedSubpageMask = 0;
 int lastSubpage = -1;
 uint8_t visited[PIXEL_COUNT];
 uint16_t floodQueue[PIXEL_COUNT];
@@ -89,6 +93,7 @@ uint32_t lastMeasurementUs = 0;
 
 uint32_t lastStatusMs = 0;
 uint32_t activeI2CFrequency = I2C_SAFE_FREQUENCY;
+uint32_t frameCounter = 0;
 uint32_t fpsWindowStartMs = 0;
 uint32_t fpsWindowFrames = 0;
 float measuredFps = 0.0f;
@@ -101,7 +106,6 @@ uint8_t switchCandidateCount = 0;
 uint32_t rejectedFrameCount = 0;
 bool hasValidSceneMean = false;
 float lastValidSceneMean = 0.0f;
-uint8_t consecutiveReadErrors = 0;
 
 float clampFloat(float value, float lower, float upper) {
   if (value < lower) {
@@ -173,12 +177,8 @@ void updateMotionAxis(float desiredVelocity, float dt, float direction,
 }
 
 void servoInterpolationTask(void *) {
-  uint32_t previousStepUs = micros();
+  constexpr float dt = SERVO_TICK_MS / 1000.0f;
   while (true) {
-    const uint32_t stepUs = micros();
-    const float dt = clampFloat((stepUs - previousStepUs) / 1e6f,
-                                0.005f, 0.05f);
-    previousStepUs = stepUs;
     float pan = panPulseUs;
     float tilt = tiltPulseUs;
     float predictedX;
@@ -254,23 +254,13 @@ bool getPredictedTarget(float &predictedX, float &predictedY) {
   return true;
 }
 
-bool isCurrentSubpagePixel(int index) {
-  const int row = index / FRAME_COLS;
-  const int col = index % FRAME_COLS;
-  return ((row + col) & 1) == lastSubpage;
-}
-
-bool locateHotTarget(float &targetPanAxis, float &targetTiltAxis,
-                     float &maximumTemp, float &sceneMean,
-                     bool &targetAssociated) {
+bool locateHotTarget(float &targetX, float &targetY, float &maximumTemp,
+                     float &sceneMean) {
   sceneMean = 0.0f;
   maximumTemp = -1000.0f;
   int validPixelCount = 0;
 
   for (int i = 0; i < PIXEL_COUNT; ++i) {
-    if (!isCurrentSubpagePixel(i)) {
-      continue;
-    }
     float temperature = frame[i];
     if (!isfinite(temperature) || temperature < -40.0f ||
         temperature > 300.0f) {
@@ -302,8 +292,7 @@ bool locateHotTarget(float &targetPanAxis, float &targetTiltAxis,
   float bestMetric = -1000000.0f;
 
   for (int start = 0; start < PIXEL_COUNT; ++start) {
-    if (!isCurrentSubpagePixel(start) || visited[start] ||
-        !isfinite(frame[start]) || frame[start] <= threshold) {
+    if (visited[start] || !isfinite(frame[start]) || frame[start] <= threshold) {
       continue;
     }
 
@@ -315,7 +304,6 @@ bool locateHotTarget(float &targetPanAxis, float &targetTiltAxis,
     float totalWeight = 0.0f;
     float weightedX = 0.0f;
     float weightedY = 0.0f;
-    float componentPeak = -1000.0f;
 
     while (head < tail) {
       const int index = floodQueue[head++];
@@ -327,7 +315,6 @@ bool locateHotTarget(float &targetPanAxis, float &targetTiltAxis,
       totalWeight += weight;
       weightedX += col * weight;
       weightedY += row * weight;
-      componentPeak = fmaxf(componentPeak, frame[index]);
 
       for (int rowOffset = -1; rowOffset <= 1; ++rowOffset) {
         for (int colOffset = -1; colOffset <= 1; ++colOffset) {
@@ -341,8 +328,8 @@ bool locateHotTarget(float &targetPanAxis, float &targetTiltAxis,
             continue;
           }
           const int nextIndex = nextRow * FRAME_COLS + nextCol;
-          if (isCurrentSubpagePixel(nextIndex) && !visited[nextIndex] &&
-              isfinite(frame[nextIndex]) && frame[nextIndex] > threshold) {
+          if (!visited[nextIndex] && isfinite(frame[nextIndex]) &&
+              frame[nextIndex] > threshold) {
             visited[nextIndex] = 1;
             floodQueue[tail++] = nextIndex;
           }
@@ -355,27 +342,24 @@ bool locateHotTarget(float &targetPanAxis, float &targetTiltAxis,
     }
     const float rawX = weightedX / totalWeight;
     const float rawY = weightedY / totalWeight;
-    const float panAxis = rawY;
-    const float tiltAxis = (FRAME_COLS - 1) - rawX;
-    const float deltaX = panAxis - predictedX;
-    const float deltaY = tiltAxis - predictedY;
+    const float physicalX = rawY;
+    const float physicalY = (FRAME_COLS - 1) - rawX;
+    const float deltaX = physicalX - predictedX;
+    const float deltaY = physicalY - predictedY;
     const float distanceSquared = deltaX * deltaX + deltaY * deltaY;
     const bool associated = predictorAvailable &&
                             distanceSquared <= ASSOCIATION_RADIUS_PIXELS *
                                                    ASSOCIATION_RADIUS_PIXELS;
-    // Prefer the nearest associated region. During reacquisition, prefer the
-    // hottest region and use area only as a small tie breaker.
-    const float metric = associated
-                             ? -distanceSquared
-                             : componentPeak + fminf(area, 20) * 0.02f;
+    // A distant region remains eligible, but updateTracker() requires it to
+    // stay in the same place for several subpages before switching targets.
+    const float metric = associated ? -distanceSquared : totalWeight;
     if (!bestFound || (associated && !bestAssociated) ||
         (associated == bestAssociated && metric > bestMetric)) {
       bestFound = true;
       bestAssociated = associated;
       bestMetric = metric;
-      targetPanAxis = panAxis;
-      targetTiltAxis = tiltAxis;
-      targetAssociated = associated;
+      targetX = rawX;
+      targetY = rawY;
     }
   }
   return bestFound;
@@ -384,15 +368,17 @@ bool locateHotTarget(float &targetPanAxis, float &targetTiltAxis,
 bool frameIsPlausible(float sceneMean, float maximumTemp) {
   if (!isfinite(sceneMean) || !isfinite(maximumTemp) ||
       sceneMean < MIN_PLAUSIBLE_SCENE_MEAN_C ||
-      sceneMean > MAX_PLAUSIBLE_SCENE_MEAN_C || maximumTemp < sceneMean) {
+      sceneMean > MAX_PLAUSIBLE_SCENE_MEAN_C || maximumTemp < sceneMean ||
+      maximumTemp > 300.0f) {
     return false;
   }
   return !hasValidSceneMean ||
          fabsf(sceneMean - lastValidSceneMean) <= MAX_SCENE_MEAN_STEP_C;
 }
 
-bool updateTracker(float measuredX, float measuredY,
-                   bool measurementAssociated) {
+bool updateTracker(float rawTargetX, float rawTargetY) {
+  const float measuredX = rawTargetY;
+  const float measuredY = (FRAME_COLS - 1) - rawTargetX;
   const uint32_t nowUs = micros();
   float dt = lastMeasurementUs == 0 ? 0.1f : (nowUs - lastMeasurementUs) / 1e6f;
   lastMeasurementUs = nowUs;
@@ -412,7 +398,9 @@ bool updateTracker(float measuredX, float measuredY,
     const float predictedY = trackerY + trackerVelocityY * dt;
     const float residualX = measuredX - predictedX;
     const float residualY = measuredY - predictedY;
-    if (!measurementAssociated) {
+    const float jumpDistance = sqrtf(residualX * residualX + residualY * residualY);
+
+    if (jumpDistance > MAX_MEASUREMENT_JUMP_PIXELS) {
       const float candidateDeltaX = measuredX - switchCandidateX;
       const float candidateDeltaY = measuredY - switchCandidateY;
       const bool sameCandidate =
@@ -461,6 +449,16 @@ bool updateTracker(float measuredX, float measuredY,
   return true;
 }
 
+void printCsvFrame() {
+  for (int i = 0; i < PIXEL_COUNT; ++i) {
+    if (i != 0) {
+      Serial.write(',');
+    }
+    Serial.print(frame[i], 2);
+  }
+  Serial.write('\n');
+}
+
 int readThermalSubpage() {
   const int subpage = mlx.MLX90640_GetFrameData(0, rawSubpage);
   if (subpage < 0) {
@@ -469,6 +467,7 @@ int readThermalSubpage() {
   const float ambient = mlx.MLX90640_GetTa(rawSubpage, &mlx._params);
   mlx.MLX90640_CalculateTo(rawSubpage, &mlx._params, THERMAL_EMISSIVITY,
                            ambient - OPENAIR_TA_SHIFT, frame);
+  receivedSubpageMask |= 1U << subpage;
   lastSubpage = subpage;
   return subpage;
 }
@@ -517,7 +516,7 @@ bool initializeThermalSensor() {
       Wire.end();
       Wire.setBufferSize(1024);
       if (Wire.begin(SDA_PIN, SCL_PIN, frequency)) {
-        Wire.setTimeOut(200);
+        Wire.setTimeOut(2000);
         if (mlx.begin(MLX90640_I2CADDR_DEFAULT, &Wire)) {
           activeI2CFrequency = frequency;
           return true;
@@ -543,30 +542,21 @@ void configureSensorForBusSpeed() {
                          : MLX90640_4_HZ);
 }
 
-void invalidateTracker() {
-  portENTER_CRITICAL(&trackerMux);
-  trackerValid = false;
-  trackerVelocityX = 0.0f;
-  trackerVelocityY = 0.0f;
-  portEXIT_CRITICAL(&trackerMux);
-  switchCandidateCount = 0;
-  lastMeasurementUs = 0;
-}
-
-bool recoverThermalSensor() {
-  Serial.printf("# RECOVERY: restarting MLX90640 after %u read errors\n",
-                consecutiveReadErrors);
-  invalidateTracker();
-  if (!initializeThermalSensor()) {
-    Serial.println("# ERROR: MLX90640 recovery failed");
+bool reduceI2cSpeed() {
+  if (activeI2CFrequency >= I2C_TURBO_FREQUENCY) {
+    activeI2CFrequency = I2C_FAST_FREQUENCY;
+  } else if (activeI2CFrequency >= I2C_FAST_FREQUENCY) {
+    activeI2CFrequency = I2C_MEDIUM_FREQUENCY;
+  } else if (activeI2CFrequency >= I2C_MEDIUM_FREQUENCY) {
+    activeI2CFrequency = I2C_SAFE_FREQUENCY;
+  } else {
     return false;
   }
+  Wire.setClock(activeI2CFrequency);
   configureSensorForBusSpeed();
+  receivedSubpageMask = 0;
   discardFrames = 2;
-  hasValidSceneMean = false;
-  consecutiveReadErrors = 0;
-  Serial.printf("# RECOVERY: MLX90640 ready, I2C=%lu Hz\n",
-                activeI2CFrequency);
+  Serial.printf("# INIT: I2C fallback to %lu Hz\n", activeI2CFrequency);
   return true;
 }
 
@@ -612,19 +602,18 @@ void loop() {
   const uint32_t readStartedUs = micros();
   const int subpage = readThermalSubpage();
   if (subpage < 0) {
-    ++consecutiveReadErrors;
-    if (consecutiveReadErrors >= 3 && !recoverThermalSensor()) {
-      delay(500);
-    } else {
-      delay(1);
+    if (reduceI2cSpeed()) {
+      return;
     }
+    Serial.println("# ERROR: failed to read frame");
+    delay(10);
     return;
   }
-  consecutiveReadErrors = 0;
   lastReadMs = (micros() - readStartedUs) / 1000.0f;
   averageReadMs = averageReadMs == 0.0f
                       ? lastReadMs
                       : averageReadMs * 0.9f + lastReadMs * 0.1f;
+  ++frameCounter;
   ++fpsWindowFrames;
   const uint32_t fpsElapsedMs = millis() - fpsWindowStartMs;
   if (fpsElapsedMs >= 1000) {
@@ -633,14 +622,15 @@ void loop() {
     fpsWindowStartMs = millis();
   }
 
-  float targetPanAxis = 0.0f;
-  float targetTiltAxis = 0.0f;
+  if (receivedSubpageMask != 0x03) {
+    return;
+  }
+
+  float targetX = 0.0f;
+  float targetY = 0.0f;
   float maximumTemp = 0.0f;
   float sceneMean = 0.0f;
-  bool targetAssociated = false;
-  bool targetFound = locateHotTarget(targetPanAxis, targetTiltAxis,
-                                     maximumTemp, sceneMean,
-                                     targetAssociated);
+  bool targetFound = locateHotTarget(targetX, targetY, maximumTemp, sceneMean);
   bool frameValid = frameIsPlausible(sceneMean, maximumTemp);
   bool targetAccepted = false;
 
@@ -654,29 +644,25 @@ void loop() {
     lastValidSceneMean = sceneMean;
     hasValidSceneMean = true;
     if (targetFound) {
-      targetAccepted = updateTracker(targetPanAxis, targetTiltAxis,
-                                     targetAssociated);
+      targetAccepted = updateTracker(targetX, targetY);
     }
   }
 
   if (millis() - lastStatusMs >= 1000) {
     lastStatusMs = millis();
-    Serial.printf("# CTRL page=%d valid=%d found=%d associated=%d accepted=%d "
-                  "pan_px=%.2f tilt_px=%.2f "
+    Serial.printf("# CTRL page=%d valid=%d found=%d accepted=%d x=%.2f y=%.2f "
                   "mean=%.2f max=%.2f "
                   "delta=%.2f update_hz=%.1f page_ms=%.1f i2c=%lu "
-                  "rejected=%lu pan_us=%.0f tilt_us=%.0f "
-                  "pan_limit=%d tilt_limit=%d\n",
-                  lastSubpage, frameValid, targetFound, targetAssociated,
-                  targetAccepted, targetPanAxis, targetTiltAxis,
-                  sceneMean, maximumTemp,
+                  "rejected=%lu pan_us=%.0f tilt_us=%.0f\n",
+                  lastSubpage, frameValid, targetFound, targetAccepted, targetX,
+                  targetY, sceneMean, maximumTemp,
                   maximumTemp - sceneMean, measuredFps, averageReadMs,
                   activeI2CFrequency, rejectedFrameCount,
-                  panPulseUs, tiltPulseUs,
-                  panPulseUs <= PAN_MIN_US + 1.0f ||
-                      panPulseUs >= PAN_MAX_US - 1.0f,
-                  tiltPulseUs <= TILT_MIN_US + 1.0f ||
-                      tiltPulseUs >= TILT_MAX_US - 1.0f);
+                  panPulseUs, tiltPulseUs);
+  }
+
+  if (PRINT_CSV && frameValid && frameCounter % CSV_FRAME_DIVIDER == 0) {
+    printCsvFrame();
   }
   delay(1);  // Allow the ESP32 idle task to service the task watchdog.
 }
