@@ -1,5 +1,6 @@
 import argparse
 import math
+import pathlib
 import queue
 import sys
 import threading
@@ -9,6 +10,8 @@ from dataclasses import dataclass
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.animation import FuncAnimation
+
+from thermal_recording import RecordingError, inspect_recording, iter_recorded_frames
 
 
 FRAME_ROWS = 24
@@ -157,6 +160,55 @@ class DemoFrameReader(threading.Thread):
         self.stop_event.set()
 
 
+class RecordingFrameReader(threading.Thread):
+    def __init__(
+        self,
+        path: pathlib.Path,
+        output: queue.Queue[FramePacket],
+        speed: float = 1.0,
+        loop: bool = False,
+    ):
+        super().__init__(daemon=True)
+        self.path = path
+        self.output = output
+        self.speed = speed
+        self.loop = loop
+        self.stop_event = threading.Event()
+        self.error: Exception | None = None
+
+    def run(self):
+        try:
+            while not self.stop_event.is_set():
+                previous_millis = None
+                frames_read = 0
+                for recorded in iter_recorded_frames(self.path, strict=False):
+                    if self.stop_event.is_set():
+                        return
+                    if previous_millis is not None:
+                        delta_ms = (recorded.device_millis - previous_millis) & 0xFFFFFFFF
+                        delay = min(delta_ms / 1000.0 / self.speed, 5.0)
+                        if self.stop_event.wait(delay):
+                            return
+                    previous_millis = recorded.device_millis
+                    frames_read += 1
+                    packet = FramePacket(recorded.temperatures, time.monotonic())
+                    try:
+                        self.output.put_nowait(packet)
+                    except queue.Full:
+                        try:
+                            self.output.get_nowait()
+                        except queue.Empty:
+                            pass
+                        self.output.put_nowait(packet)
+                if not self.loop or frames_read == 0:
+                    return
+        except Exception as exc:
+            self.error = exc
+
+    def stop(self):
+        self.stop_event.set()
+
+
 class ThermalViewer:
     def __init__(
         self,
@@ -233,7 +285,7 @@ class ThermalViewer:
                 return latest
 
     def _update_scale(self, frame: np.ndarray):
-        target_min, target_max = np.percentile(frame, [2, 98])
+        target_min, target_max = np.nanpercentile(frame, [2, 98])
         if target_max - target_min < 2.0:
             center = (target_min + target_max) / 2
             target_min, target_max = center - 1.0, center + 1.0
@@ -268,7 +320,7 @@ class ThermalViewer:
         self._update_scale(display_frame)
 
         max_row, max_col = np.unravel_index(
-            np.argmax(display_frame), display_frame.shape
+            np.nanargmax(display_frame), display_frame.shape
         )
         self.max_marker.set_data([max_col], [max_row])
         self.direction_line.set_data(
@@ -309,8 +361,9 @@ class ThermalViewer:
 
         self.status.set_text(
             f"{self.source_name} | {self.fps:.1f} FPS | "
-            f"min {display_frame.min():.2f} | mean {display_frame.mean():.2f} | "
-            f"max {display_frame.max():.2f} degC"
+            f"min {np.nanmin(display_frame):.2f} | "
+            f"mean {np.nanmean(display_frame):.2f} | "
+            f"max {np.nanmax(display_frame):.2f} degC"
         )
         return self.image, self.max_marker, self.center_marker, self.direction_line, self.status
 
@@ -353,6 +406,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Rotate the displayed frame for the camera mounting orientation",
     )
     parser.add_argument("--demo", action="store_true", help="Use generated demo frames")
+    parser.add_argument("--file", type=pathlib.Path, help="Play a downloaded TCIR file")
+    parser.add_argument(
+        "--speed", type=float, default=1.0,
+        help="TCIR playback speed multiplier (default: 1.0)",
+    )
+    parser.add_argument("--loop", action="store_true", help="Loop TCIR playback")
     return parser
 
 
@@ -361,10 +420,24 @@ def main() -> int:
     if args.vmin is not None and args.vmax is not None and args.vmin >= args.vmax:
         print("ERROR: --vmin must be lower than --vmax", file=sys.stderr)
         return 2
+    if args.demo and args.file:
+        print("ERROR: --demo and --file cannot be used together", file=sys.stderr)
+        return 2
+    if args.speed <= 0:
+        print("ERROR: --speed must be greater than zero", file=sys.stderr)
+        return 2
 
     frames: queue.Queue[FramePacket] = queue.Queue(maxsize=2)
     try:
-        if args.demo:
+        if args.file:
+            metadata, frame_count = inspect_recording(args.file, strict=False)
+            if (metadata.rows, metadata.cols) != (FRAME_ROWS, FRAME_COLS):
+                raise RuntimeError(
+                    f"Unsupported recording size: {metadata.cols}x{metadata.rows}"
+                )
+            reader = RecordingFrameReader(args.file, frames, args.speed, args.loop)
+            source_name = f"{args.file.name} | {frame_count} frames | {args.speed:g}x"
+        elif args.demo:
             reader = DemoFrameReader(frames)
             source_name = "Demo"
         else:
@@ -376,7 +449,7 @@ def main() -> int:
                 startup_command="v" if args.manual_stream else None,
             )
             source_name = f"{port} @ {args.baud}"
-    except RuntimeError as exc:
+    except (OSError, RuntimeError, RecordingError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 

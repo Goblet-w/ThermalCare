@@ -6,7 +6,9 @@ build/
 *.elf
 *.map
 *.log
+*.tcir
+*.part
+recordings/
 
 .vscode/
 .idea/
-
